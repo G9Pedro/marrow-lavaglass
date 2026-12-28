@@ -1,0 +1,217 @@
+namespace lavaglass
+
+// Sand that touches lava turns into glass.
+// Written new in Blood after the behaviour of Mars-The-Planet/Lava-Turns-Sand-into-Glass (MIT).
+//
+// Upstream looks at a block when it is placed, lands or has a neighbour change. Here the
+// server reads Marrow's feed of changed blocks and looks at each one and its six neighbours.
+
+priv const DEFAULT_BLOCKS: str = "minecraft:sand,minecraft:red_sand"
+/// The most entries of the list and the longest one that are read.
+priv const MOST_BLOCKS: u64 = 64u64
+priv const LONGEST_ID: u64 = 128u64
+
+priv const OTHER: u8 = 0u8
+priv const LAVA: u8 = 1u8
+priv const LISTED: u8 = 2u8
+
+/// Where lava can be to turn a block: above it and beside it, not below.
+priv const WET: [[i32; 3]; 5] = [[0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+
+/// A block that was placed into lava.
+@derive(Copy)
+struct Spot {
+    dim: i32
+    x: i32
+    y: i32
+    z: i32
+    ticks: u8
+}
+
+pub struct State {
+    stale: bool
+    blocks: Vec<str>
+    /// What each block state seen so far is, so its name is read once.
+    kinds: Map<u32, u8>
+    cursor: u64
+    /// Last tick's changes: looked at once more, in case the blocks were not up to date yet.
+    again: Vec<marrow.BlockChange>
+    placed: Vec<Spot>
+}
+
+/// The option of `config/lavaglass.bcfg`, with upstream's name.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("lavaglass")
+    content.CfgSchema.add(mut s, content.CfgField.text("blocks_to_glass", DEFAULT_BLOCKS).server()
+        .with_label("List of blocks that lava turns into glass")
+        .with_tooltip("Block ids with a comma between them"))
+    s
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<State>>() {
+        std.Box.new<State>(State {
+            stale: true,
+            blocks: Vec.new<str>(),
+            kinds: Map.new<u32, u8>(),
+            cursor: 0u64,
+            again: Vec.new<marrow.BlockChange>(),
+            placed: Vec.new<Spot>(),
+        })
+    }
+}
+
+/// The ids of the option's text. An id without a namespace is Minecraft's.
+priv fn parse_list(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for part in text.split(",") {
+        let id: str = part.trim().clone()
+        if id.is_empty() || id.len() > LONGEST_ID || out.len() >= MOST_BLOCKS {
+            continue
+        }
+        out.push(if id.contains(":") { id } else { "minecraft:$id" })
+    }
+    out
+}
+
+priv fn refresh(mut st: State) needs { marrow.Save } {
+    if st.stale {
+        st.blocks = parse_list(marrow.Save.cfg_get("blocks_to_glass", DEFAULT_BLOCKS))
+        st.kinds = Map.new<u32, u8>()
+        st.stale = false
+    }
+}
+
+priv fn kind(mut st: State, state: u32) -> u8 needs { marrow.WorldRead } {
+    if st.kinds.lookup(state) is .Some(known) {
+        return known
+    }
+    let raw: [u8; 256] = [0u8; 256]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut raw)
+    if n <= 0i64 || n > 256i64 {
+        return OTHER
+    }
+    let name: str = std.text.from_utf8_lossy(raw[0u64..n.to_u64()])
+    let end: u64 = try { name.find("[")? } catch { _ => name.len() }
+    let block: str = name[0u64..end].clone()
+    let found: u8 = if block == "minecraft:lava" {
+        LAVA
+    } else if st.blocks.contains(block) {
+        LISTED
+    } else {
+        OTHER
+    }
+    st.kinds.insert(state, found)
+    found
+}
+
+priv fn at(mut st: State, dim: i32, x: i32, y: i32, z: i32) -> u8 needs { marrow.WorldRead } {
+    kind(mut st, marrow.WorldRead.get_block(dim, x, y, z))
+}
+
+priv fn glaze(dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.WorldRead.block_state_id("minecraft:glass") is .Some(glass) {
+        marrow.WorldWrite.set_block(dim, x, y, z, glass)
+    }
+}
+
+/// Turns the block at the position into glass when it is listed and lava touches it.
+priv fn check(mut st: State, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if at(mut st, dim, x, y, z) != LISTED {
+        return
+    }
+    for side in WET {
+        if at(mut st, dim, x + side[0], y + side[1], z + side[2]) == LAVA {
+            glaze(dim, x, y, z)
+            return
+        }
+    }
+}
+
+/// A block changed: it and the blocks it touches are looked at, as a neighbour update would.
+priv fn look(mut st: State, c: marrow.BlockChange) needs { marrow.WorldRead, marrow.WorldWrite } {
+    check(mut st, c.dim, c.x, c.y, c.z)
+    check(mut st, c.dim, c.x, c.y - 1i32, c.z)
+    for side in WET {
+        check(mut st, c.dim, c.x + side[0], c.y + side[1], c.z + side[2])
+    }
+}
+
+priv fn turn(mut st: State) needs { marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    refresh(mut st)
+    let i: u64 = 0u64
+    while i < st.placed.len() {
+        let spot: Spot = st.placed[i]
+        let listed: bool = at(mut st, spot.dim, spot.x, spot.y, spot.z) == LISTED
+        if listed {
+            glaze(spot.dim, spot.x, spot.y, spot.z)
+        }
+        if listed || spot.ticks == 0u8 {
+            let _: Spot = st.placed.swap_remove(i) ?? spot
+        } else {
+            st.placed[i].ticks -= 1u8
+            i += 1u64
+        }
+    }
+    for c in st.again {
+        look(mut st, c)
+    }
+    st.again.clear()
+    let out: [marrow.BlockChange; 64] = [marrow.block_change_empty(); 64]
+    loop {
+        let n: u32 = marrow.WorldRead.block_changes(st.cursor, mut out)
+        if n == 0u32 {
+            break
+        }
+        for k in 0u64..n.to_u64() {
+            st.cursor = out[k].seq
+            look(mut st, out[k])
+            st.again.push(out[k])
+        }
+    }
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    turn(mut sl[0u64])
+}
+
+/// Lava that the placed block replaces is gone before the change is read, so it is noted here.
+pub fn on_block_place() needs { marrow.Core, marrow.Save, marrow.WorldRead } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    // `/setblock` and structures come with no item: upstream does not look at them here.
+    if ev.item_hash == 0u64 {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    refresh(mut sl[0u64])
+    if kind(mut sl[0u64], ev.block_state_id) == LISTED && at(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z) == LAVA {
+        sl[0u64].placed.push(Spot { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, ticks: 1u8 })
+    }
+}
+
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    sl[0u64].stale = true
+}
+
+/// Nothing of the last world is kept.
+pub fn on_world_load() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    sl[0u64].stale = true
+    sl[0u64].cursor = 0u64
+    sl[0u64].again.clear()
+    sl[0u64].placed.clear()
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<State>>()
+}

@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Mars-The-Planet/Lava-Turns-Sand-into-Glass (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "lavaglass"
+    name: "Lava Turns Sand into Glass (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Sand that touches lava turns into glass. Unofficial Marrow port of Lava Turns Sand into Glass."
+    side: .Server
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Mars (upstream)"]
+    icon: "assets/lavaglass/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-lavaglass"
+    homepage: "https://github.com/G9Pedro/marrow-lavaglass"
+    issues: "https://github.com/G9Pedro/marrow-lavaglass/issues"
+    caps: [.WorldRead, .WorldWrite, .Save]
+    hooks: [.WorldLoad, .ConfigReload, .ServerTick, .BlockPlace, .Shutdown]
+    has_config_screen: true
+    deps: []
+}

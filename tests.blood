@@ -1,0 +1,201 @@
+namespace lavaglass
+
+priv const AIR: u32 = 0u32
+priv const STONE: u32 = 1u32
+priv const SAND: u32 = 2u32
+priv const RED_SAND: u32 = 3u32
+priv const GRAVEL: u32 = 4u32
+priv const GLASS: u32 = 5u32
+priv const WATER: u32 = 6u32
+priv const LAVA_SOURCE: u32 = 7u32
+priv const LAVA_FLOW: u32 = 8u32
+
+priv fn state(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: u32, name: str) {
+    let none: [f32; 0] = []
+    marrow.sim_register_block_state(s, id, name, id != LAVA_FLOW, marrow.BLOCK_KNOWN, 1.0f32, none)
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    state(s, AIR, "minecraft:air")
+    state(s, STONE, "minecraft:stone")
+    state(s, SAND, "minecraft:sand")
+    state(s, RED_SAND, "minecraft:red_sand")
+    state(s, GRAVEL, "minecraft:gravel")
+    state(s, GLASS, "minecraft:glass")
+    state(s, WATER, "minecraft:water[level=0]")
+    state(s, LAVA_SOURCE, "minecraft:lava[level=0]")
+    state(s, LAVA_FLOW, "minecraft:lava[level=3]")
+    s
+}
+
+priv fn put(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32, id: u32) {
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(0i32, x, y, z, id) }
+}
+
+priv fn get(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32) -> u32 {
+    provide { marrow.SimHost(s) } { marrow.WorldRead.get_block(0i32, x, y, z) }
+}
+
+priv fn tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_server_tick() }
+}
+
+/// A player places `id` at the position: the hook runs before the block is there.
+priv fn place(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, id: u32) {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = 1u32
+    ev.x = x
+    ev.y = 64i32
+    ev.z = 1i32
+    ev.item_hash = content.id_hash_full("minecraft:sand")
+    ev.block_state_id = id
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } { on_block_place() }
+    put(s, x, 64i32, 1i32, id)
+}
+
+priv fn done(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "sand placed beside or under lava turns into glass, red sand too" {
+    let sides: [[i32; 3]; 5] = [[0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+    for side in sides {
+        for sand in [SAND, RED_SAND] {
+            let s = world()
+            defer marrow.sim_close(move s)
+            put(s, 5i32 + side[0], 64i32 + side[1], 5i32 + side[2], LAVA_SOURCE)
+            tick(s)
+            put(s, 5i32, 64i32, 5i32, sand)
+            tick(s)
+            assert get(s, 5i32, 64i32, 5i32) == GLASS
+            done(s)
+        }
+    }
+}
+
+test "lava that flows up to sand turns it into glass" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    put(s, 5i32, 64i32, 5i32, SAND)
+    tick(s)
+    tick(s)
+    assert get(s, 5i32, 64i32, 5i32) == SAND
+    put(s, 6i32, 64i32, 5i32, LAVA_FLOW)
+    tick(s)
+    assert get(s, 6i32, 64i32, 5i32) == LAVA_FLOW
+    assert get(s, 5i32, 64i32, 5i32) == GLASS
+    done(s)
+}
+
+test "lava below sand, other blocks and other liquids change nothing" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    put(s, 1i32, 63i32, 1i32, LAVA_SOURCE)
+    put(s, 1i32, 64i32, 1i32, SAND)
+    put(s, 5i32, 64i32, 5i32, GRAVEL)
+    put(s, 6i32, 64i32, 5i32, LAVA_SOURCE)
+    put(s, 9i32, 64i32, 9i32, SAND)
+    put(s, 10i32, 64i32, 9i32, WATER)
+    // Lava only across a corner.
+    put(s, 8i32, 64i32, 8i32, LAVA_SOURCE)
+    tick(s)
+    tick(s)
+    assert get(s, 1i32, 64i32, 1i32) == SAND
+    assert get(s, 5i32, 64i32, 5i32) == GRAVEL
+    assert get(s, 9i32, 64i32, 9i32) == SAND
+    done(s)
+}
+
+test "a change beside sand that already has lava next to it turns it" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    put(s, 5i32, 64i32, 5i32, SAND)
+    put(s, 6i32, 64i32, 5i32, LAVA_SOURCE)
+    // As after world generation: nothing has changed there since.
+    marrow.sim_clear_block_changes(s)
+    tick(s)
+    assert get(s, 5i32, 64i32, 5i32) == SAND
+    put(s, 4i32, 64i32, 5i32, STONE)
+    tick(s)
+    assert get(s, 5i32, 64i32, 5i32) == GLASS
+    done(s)
+}
+
+test "sand placed into a single block of lava turns into glass" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    put(s, 3i32, 64i32, 1i32, LAVA_SOURCE)
+    tick(s)
+    place(s, 3i32, SAND)
+    tick(s)
+    assert get(s, 3i32, 64i32, 1i32) == GLASS
+    // A placement another mod refused leaves the lava and is forgotten.
+    put(s, 7i32, 64i32, 1i32, LAVA_SOURCE)
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.x = 7i32
+    ev.y = 64i32
+    ev.z = 1i32
+    ev.item_hash = content.id_hash_full("minecraft:sand")
+    ev.block_state_id = SAND
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } { on_block_place() }
+    tick(s)
+    tick(s)
+    tick(s)
+    assert get(s, 7i32, 64i32, 1i32) == LAVA_SOURCE
+    put(s, 7i32, 64i32, 1i32, SAND)
+    tick(s)
+    assert get(s, 7i32, 64i32, 1i32) == SAND
+    done(s)
+}
+
+test "the list of blocks follows the config after a reload" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    tick(s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("blocks_to_glass", " gravel, , minecraft:stone")
+    }
+    put(s, 6i32, 64i32, 5i32, LAVA_SOURCE)
+    put(s, 5i32, 64i32, 5i32, GRAVEL)
+    tick(s)
+    assert get(s, 5i32, 64i32, 5i32) == GRAVEL
+    provide { marrow.SimHost(s) } { on_config_reload() }
+    put(s, 6i32, 64i32, 5i32, LAVA_FLOW)
+    tick(s)
+    assert get(s, 5i32, 64i32, 5i32) == GLASS
+    put(s, 6i32, 64i32, 9i32, LAVA_SOURCE)
+    put(s, 5i32, 64i32, 9i32, SAND)
+    tick(s)
+    assert get(s, 5i32, 64i32, 9i32) == SAND
+    done(s)
+}
+
+test "a long list is cut off" {
+    assert parse_list("").is_empty()
+    let text: str = "sand"
+    for _ in 0u64..80u64 {
+        text.push(",sand")
+    }
+    assert parse_list(text).len() == 64u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet_ticks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } {
+        for _ in 0u64..20u64 {
+            on_server_tick()
+        }
+    }
+}
+
+test "a tick with no changed block allocates nothing" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    tick(s)
+    quiet_ticks(s)
+    done(s)
+}
